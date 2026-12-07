@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import Script from "next/script";
 import type { ScanResult } from "@/lib/scanWallet";
 import type { ContractCheckResult } from "@/lib/checkContract";
 
@@ -9,6 +10,15 @@ const RISK_STYLES = {
   yellow: { bg: "bg-warn/10", border: "border-warn/40", text: "text-warn", dot: "bg-warn" },
   green: { bg: "bg-primary/10", border: "border-primary/40", text: "text-primary", dot: "bg-primary" },
 } as const;
+
+declare global {
+  interface Window {
+    turnstile?: {
+      render: (el: HTMLElement, opts: Record<string, unknown>) => string;
+      reset: (id?: string) => void;
+    };
+  }
+}
 
 type Tab = "wallet" | "contract" | "message";
 
@@ -351,6 +361,25 @@ function MessageChecker() {
   const [limitInfo, setLimitInfo] = useState<{ remaining: number; limit: number } | null>(
     null
   );
+  const [token, setToken] = useState("");
+  const widgetRef = useRef<HTMLDivElement>(null);
+  const widgetId = useRef<string | null>(null);
+
+  function renderWidget() {
+    const ts = window.turnstile;
+    if (!ts || !widgetRef.current || widgetId.current !== null) return;
+    widgetId.current = ts.render(widgetRef.current, {
+      sitekey: process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY,
+      theme: "dark",
+      callback: (t: string) => setToken(t),
+      "expired-callback": () => setToken(""),
+      "error-callback": () => setToken(""),
+    });
+  }
+
+  useEffect(() => {
+    renderWidget();
+  }, []);
 
   async function handleCheck() {
     setLoading(true);
@@ -360,7 +389,7 @@ function MessageChecker() {
       const res = await fetch("/api/scam-check", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, identifier: "anonymous", isPremium: false }),
+        body: JSON.stringify({ text, turnstileToken: token }),
       });
       const data = await res.json();
 
@@ -380,6 +409,9 @@ function MessageChecker() {
       setError(e instanceof Error ? e.message : "Something went wrong");
     } finally {
       setLoading(false);
+      // tokens are single-use, so get a fresh one for the next check
+      setToken("");
+      if (widgetId.current !== null) window.turnstile?.reset(widgetId.current);
     }
   }
 
@@ -392,16 +424,23 @@ function MessageChecker() {
         rows={5}
         className="w-full bg-ink2 border border-white/10 rounded-lg px-4 py-3 text-sm outline-none focus:border-primary/60 mb-3 resize-none"
       />
+      <Script
+        src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"
+        strategy="afterInteractive"
+        onLoad={renderWidget}
+        onReady={renderWidget}
+      />
+      <div ref={widgetRef} className="mb-3" />
       <div className="flex items-center justify-between mb-8">
         <span className="text-xs text-muted font-mono">
           {limitInfo ? `${limitInfo.remaining}/${limitInfo.limit} checks left today` : "5 free checks/day"}
         </span>
         <button
           onClick={handleCheck}
-          disabled={loading || !text.trim()}
+          disabled={loading || !text.trim() || !token}
           className="bg-primary text-ink font-semibold px-5 py-2.5 rounded-lg text-sm hover:bg-primaryDim disabled:opacity-40"
         >
-          {loading ? "Checking…" : "Check"}
+          {loading ? "Checking…" : !token ? "Verifying…" : "Check"}
         </button>
       </div>
 
