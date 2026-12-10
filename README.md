@@ -53,6 +53,7 @@ Paste a suspicious message or link. An LLM-powered checker flags common scam pat
 - **Frontend:** [TypeScript]
 - **Chain data:** [Ink RPC, explorer API]
 - **AI:** Groq (LLM scam message detection)
+- **Bot Protection:** Cloudflare Turnstile, Redis (rate limiting )
 - **Hosting:** [Paid Services using .xyz domain]
 
 ## Architecture (short)
