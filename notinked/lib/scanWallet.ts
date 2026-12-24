@@ -2,6 +2,7 @@ import { isAddress, type Address } from "viem";
 import { INK_CLIENT as client } from "./inkClient";
 import { autoFlagIfRisky, isKnownRisk } from "./riskRegistry";
 import { checkContract, type ContractCheckResult } from "./checkContract";
+import { blockscoutLogsFetch } from "./blockscout";
 
 
 // keccak256("Approval(address,address,uint256)")
@@ -39,7 +40,7 @@ const ALLOWANCE_ABI = [
 const MAX_UINT256 = 2n ** 256n - 1n;
 const UNLIMITED_THRESHOLD = MAX_UINT256 / 2n;
 
-const EXPLORER_LEGACY_API = "https://explorer.inkonchain.com/api";
+
 
 // Risk data lives in lib/riskRegistry.ts
 export type ApprovalRisk = "red" | "yellow" | "green";
@@ -131,8 +132,9 @@ async function discoverViaBlockscout(
   url.searchParams.set("topic1", ownerTopic);
   url.searchParams.set("topic0_1_opr", "and");
 
-  const res = await fetch(url.toString());
-
+  const res = await blockscoutLogsFetch(
+  Object.fromEntries(url.searchParams.entries())
+);
   if (!res.ok) {
     throw new Error(`Explorer log search failed (${res.status})`);
   }
@@ -164,6 +166,12 @@ async function discoverViaBlockscout(
     throw new Error(
       data.message || "Unexpected response from explorer log search"
     );
+  }
+
+  if (data.result.length >= 1000) {
+  throw new Error(
+    "Blockscout returned the 1,000-log limit. Historical results may be split into smaller block ranges."
+  );
   }
 
   const logs: DiscoveredLog[] = [];
@@ -203,8 +211,10 @@ async function discoverNftApprovalLogs(wallet: Address) {
   url.searchParams.set("topic1", ownerTopic);
   url.searchParams.set("topic0_1_opr", "and");
 
-  const res = await fetch(url.toString());
-
+ const res = await blockscoutLogsFetch(
+  Object.fromEntries(url.searchParams.entries())
+);
+  
   if (!res.ok) {
     throw new Error(
       `Explorer NFT log search failed (${res.status})`
@@ -239,7 +249,11 @@ async function discoverNftApprovalLogs(wallet: Address) {
       data.message || "Unexpected response from explorer NFT log search"
     );
   }
-
+ if (data.result.length >= 1000) {
+  throw new Error(
+    "Blockscout returned the 1,000-log limit. Historical results may be split into smaller block ranges."
+  );
+}
   return data.result as Array<{
     address: string;
     topics: string[];
