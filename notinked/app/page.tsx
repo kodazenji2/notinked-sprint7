@@ -289,6 +289,8 @@ function WalletScanner() {
             {result.historicalApprovalCount === 1 ? "" : "s"} checked
           </div>
 
+          <div className="text-xs text-muted mb-4">{result.discoveryMethod}</div>
+
           {result.approvals.length === 0 && (
             <div className="text-sm text-muted text-center py-10">
               {result.historicalApprovalCount > 0
