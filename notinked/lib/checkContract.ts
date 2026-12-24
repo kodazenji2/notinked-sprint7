@@ -1,4 +1,5 @@
-import { createPublicClient, http, isAddress } from "viem";
+import { isAddress } from "viem";
+import { INK_CLIENT } from "./inkClient";
 import { autoFlagIfRisky, isKnownRisk } from "./riskRegistry";
 
 /**
@@ -18,26 +19,8 @@ import { autoFlagIfRisky, isKnownRisk } from "./riskRegistry";
  */
 
 const EXPLORER_BASE = "https://explorer.inkonchain.com/api/v2";
-const EIP1967_ADMIN_SLOT = "0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6d4" as const;
+const EIP1967_ADMIN_SLOT = "0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103" as const;
 
-// Use the keyed NodeFlare endpoint when NODEFLARE_API_KEY is set (higher
-// rate limits and access to methods the free public endpoint restricts —
-// confirmed via live testing that eth_getStorageAt 403s on /ink/public).
-// Falls back to the public endpoint if no key is configured, so this
-// still works out of the box without one.
-const INK_RPC_URL = process.env.NODEFLARE_API_KEY
-  ? `https://rpc.nodeflare.app/ink/v1/${process.env.NODEFLARE_API_KEY}`
-  : "https://rpc.nodeflare.app/ink/public";
-
-const INK_CLIENT = createPublicClient({
-  chain: {
-    id: 57073,
-    name: "Ink",
-    nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
-    rpcUrls: { default: { http: [INK_RPC_URL] } },
-  },
-  transport: http(),
-});
 const DANGEROUS_FUNCTIONS = ["mint", "blacklist", "pause", "setFee", "excludeFromFee", "setMaxTx", "blockAccount", "freeze"];
 const KNOWN_REAL_DEPLOYMENTS = new Set(["0x4200000000000000000000000000000000000006".toLowerCase()]);
 
@@ -60,6 +43,7 @@ export interface ContractCheckResult {
   dangerousFunctions?: string[];
   topHolderPercent?: number | null;
   possibleNameSpoof?: boolean | null;
+  incomplete?: boolean; // some lookups failed
   deployerAddress: string | null;
   ownershipStatus: "renounced" | "owned" | "no-owner-function" | "unknown";
   currentOwner: string | null;
@@ -149,16 +133,31 @@ async function checkContractUncached(addressInput: string): Promise<ContractChec
   let beaconAddress: string | null = null;
   let dangerousFunctions: string[] = [];
 
+  let incomplete = false;
+  let codeKnown = false;
+  let isDelegatedWallet = false;
+  try {
+    const code = await INK_CLIENT.getCode({ address: address as `0x${string}` });
+    codeKnown = true;
+    isDelegatedWallet = Boolean(code?.toLowerCase().startsWith("0xef0100")); // EIP-7702
+    if (code && code !== "0x" && !isDelegatedWallet) {
+      isContract = true;
+      deployedBytecode = code;
+    }
+  } catch {
+    incomplete = true;
+    reasons.push("Could not read this address from the Ink RPC.");
+  }
+
   try {
     const res = await fetch(`${EXPLORER_BASE}/smart-contracts/${address}`);
     if (res.ok) {
       const data = await res.json();
-      isContract = true;
       isVerified = Boolean(data.is_verified);
       contractName = data.name ?? null;
       contractSymbol = data.symbol ?? null;
       contractAbi = data.abi;
-      deployedBytecode = data.deployed_bytecode ?? null;
+      deployedBytecode = deployedBytecode ?? data.deployed_bytecode ?? null;
       isProxy = Boolean(data.proxy_type) || (Array.isArray(data.implementations) && data.implementations.length > 0);
       // CONFIRMED BUG FIX (via live testing): Blockscout already resolves
       // and returns the implementation address directly in
@@ -174,10 +173,13 @@ async function checkContractUncached(addressInput: string): Promise<ContractChec
           .filter((name) => DANGEROUS_FUNCTIONS.some((dangerous) => name.toLowerCase() === dangerous.toLowerCase()))));
       }
     } else if (res.status === 404) {
-      // Could be an unverified contract or a plain wallet — check address endpoint next
-      isContract = false;
+      if (isContract) isVerified = false;
+    } else {
+      incomplete = true;
+      reasons.push(`Ink explorer refused the verification lookup (${res.status}).`);
     }
   } catch {
+    incomplete = true;
     reasons.push("Could not reach Ink explorer to check verification status.");
   }
 
@@ -190,7 +192,7 @@ async function checkContractUncached(addressInput: string): Promise<ContractChec
     const res = await fetch(`${EXPLORER_BASE}/addresses/${address}`);
     if (res.ok) {
       const data = await res.json();
-      isContract = isContract || Boolean(data.is_contract);
+      if (!codeKnown) isContract = isContract || Boolean(data.is_contract);
       deployerAddress = data.creator_address_hash ?? null;
 
       const creationTransactionHash = data.creation_transaction_hash ?? data.creation_tx_hash;
@@ -205,8 +207,12 @@ async function checkContractUncached(addressInput: string): Promise<ContractChec
           }
         }
       }
+    } else if (res.status !== 404) {
+      incomplete = true;
+      reasons.push(`Ink explorer refused the age lookup (${res.status}).`);
     }
   } catch {
+    incomplete = true;
     reasons.push("Could not reach Ink explorer to check deployment age.");
   }
 
@@ -251,23 +257,21 @@ async function checkContractUncached(addressInput: string): Promise<ContractChec
     //
     // Data-driven registry — add a new pattern as one entry, no new
     // branching logic needed elsewhere:
-    const EIP1967_IMPLEMENTATION_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bb" as const;
-    const EIP1967_BEACON_SLOT = "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d5" as const;
-    const GNOSIS_SAFE_SINGLETON_SLOT = `0x${"0".repeat(64)}` as `0x${string}`;
+    const EIP1967_IMPLEMENTATION_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc" as const;
+    const EIP1967_BEACON_SLOT = "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50" as const;
     // Pre-EIP-1967 OpenZeppelin/zOS AdminUpgradeabilityProxy pattern —
     // an older standard with DIFFERENT slot hashes than EIP-1967, still
     // in real use today (confirmed via live testing: this is the
     // pattern behind Circle's FiatTokenProxy / USDC, among others).
     // keccak256("org.zeppelinos.proxy.implementation") and
     // keccak256("org.zeppelinos.proxy.admin") respectively.
-    const LEGACY_ZOS_IMPLEMENTATION_SLOT = "0x7050c9e0f4ca769c69bd3a8ef740bc37934f800c70a5a68e2e2f0c31c1f9ed1" as const;
+    const LEGACY_ZOS_IMPLEMENTATION_SLOT = "0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3" as const;
     const LEGACY_ZOS_ADMIN_SLOT = "0x10d6a54a4754c8869d6886b5f5d7fbfa5b4522237ea5c60d11bc4e7a1ff9390b" as const;
 
     const SLOT_REGISTRY: Array<{ label: string; slot: `0x${string}`; role: "admin" | "implementation" | "beacon" }> = [
       { label: "EIP-1967 admin", slot: EIP1967_ADMIN_SLOT, role: "admin" },
       { label: "EIP-1967 implementation", slot: EIP1967_IMPLEMENTATION_SLOT, role: "implementation" },
       { label: "EIP-1967 beacon", slot: EIP1967_BEACON_SLOT, role: "beacon" },
-      { label: "Gnosis Safe singleton", slot: GNOSIS_SAFE_SINGLETON_SLOT, role: "implementation" },
       { label: "Legacy zOS admin", slot: LEGACY_ZOS_ADMIN_SLOT, role: "admin" },
       { label: "Legacy zOS implementation", slot: LEGACY_ZOS_IMPLEMENTATION_SLOT, role: "implementation" },
     ];
@@ -333,8 +337,13 @@ async function checkContractUncached(addressInput: string): Promise<ContractChec
       deployedAt: null,
       ageInDays: null,
       isKnownRisk: false,
-      risk: "green",
-      reasons: ["This address is a regular wallet, not a contract, nothing to check here."],
+      risk: codeKnown && !isDelegatedWallet ? "green" : "yellow",
+      reasons: !codeKnown
+        ? ["Could not check this address. Do not treat it as safe."]
+        : isDelegatedWallet
+          ? ["This wallet has delegated to contract code (EIP-7702). Be careful."]
+          : ["This address is a regular wallet, not a contract, nothing to check here."],
+      incomplete: !codeKnown,
       isProxy: null,
       proxyAdmin: null,
       dangerousFunctions: [],
@@ -429,7 +438,9 @@ async function checkContractUncached(addressInput: string): Promise<ContractChec
     reasons.push("No red flags found in verification status or deployment age.");
   }
 
-  if (risk !== "green") await autoFlagIfRisky(address, risk, reasons);
+  // Never auto-flag on missing data, and never show green on it either.
+  if (risk !== "green" && !incomplete) await autoFlagIfRisky(address, risk, reasons);
+  if (incomplete && risk === "green") risk = "yellow";
 
   return {
     address,
@@ -439,6 +450,7 @@ async function checkContractUncached(addressInput: string): Promise<ContractChec
     deployedAt,
     ageInDays,
     isKnownRisk: false,
+    incomplete,
     risk,
     reasons,
     isProxy,
