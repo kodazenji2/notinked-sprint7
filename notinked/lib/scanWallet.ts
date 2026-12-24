@@ -1,35 +1,8 @@
-import { createPublicClient, http, isAddress, type Address } from "viem";
+import { isAddress, type Address } from "viem";
+import { INK_CLIENT as client } from "./inkClient";
 import { autoFlagIfRisky, isKnownRisk } from "./riskRegistry";
 import { checkContract, type ContractCheckResult } from "./checkContract";
 
-
-const MULTICALL3_ADDRESS =
-  "0xcA11bde05977b3631167028862bE2a173976CA11" as const;
-
-const INK_CHAIN = {
-  id: 57073,
-  name: "Ink",
-  nativeCurrency: {
-    name: "Ether",
-    symbol: "ETH",
-    decimals: 18,
-  },
-  rpcUrls: {
-    default: {
-      http: ["https://rpc.nodeflare.app/ink/public"],
-    },
-  },
-  contracts: {
-    multicall3: {
-      address: MULTICALL3_ADDRESS,
-    },
-  },
-} as const;
-
-const client = createPublicClient({
-  chain: INK_CHAIN,
-  transport: http(),
-});
 
 // keccak256("Approval(address,address,uint256)")
 const APPROVAL_TOPIC0 =
@@ -435,6 +408,9 @@ export async function scanWalletApprovals(
     method,
   } = approvalDiscovery.value;
 
+  const nftNote =
+    nftLogsResult.status === "rejected" ? " NFT approvals could NOT be checked." : "";
+
   const nftLogs =
     nftLogsResult.status === "fulfilled"
       ? nftLogsResult.value
@@ -639,7 +615,7 @@ export async function scanWalletApprovals(
           reason: reasons.join(" "),
         };
 
-        if (risk !== "green") {
+        if (risk !== "green" && !contractCheck.incomplete) {
           await autoFlagIfRisky(
             approval.spender,
             risk,
@@ -763,6 +739,6 @@ export async function scanWalletApprovals(
       logs.length,
     historicalNftApprovalCount:
       nftLogs.length,
-    discoveryMethod: method,
+    discoveryMethod: method + nftNote,
   };
 }
