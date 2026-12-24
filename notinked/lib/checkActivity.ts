@@ -1,4 +1,5 @@
 import { isAddress } from "viem";
+import { blockscoutFetch } from "./blockscout";
 
 /**
  * On-chain activity snapshot — NOT an official INK points calculator.
@@ -12,7 +13,7 @@ import { isAddress } from "viem";
  *
  */
 
-const EXPLORER_BASE = "https://explorer.inkonchain.com/api/v2";
+
 
 const KNOWN_PROTOCOLS: Record<string, string> = {
   // Nado mainnet contracts from the official deployment documentation.
@@ -41,7 +42,7 @@ export async function checkActivity(walletInput: string): Promise<ActivityCheckR
   }
   const wallet = walletInput;
 
-  const addrRes = await fetch(`${EXPLORER_BASE}/addresses/${wallet}`);
+  const addrRes = await blockscoutFetch(`/addresses/${wallet}`);
   if (!addrRes.ok) {
     throw new Error(
       addrRes.status === 404
@@ -59,7 +60,7 @@ export async function checkActivity(walletInput: string): Promise<ActivityCheckR
 
   let realTxTotal: number | null = null;
   try {
-    const countersRes = await fetch(`${EXPLORER_BASE}/addresses/${wallet}/counters`);
+    const countersRes = await blockscoutFetch(`/addresses/${wallet}/counters`);
     if (countersRes.ok) {
       const countersData = await countersRes.json();
       if (countersData.transactions_count) {
@@ -71,7 +72,7 @@ export async function checkActivity(walletInput: string): Promise<ActivityCheckR
     // to the honest "we only know what we can see" behavior below.
   }
 
-  const txRes = await fetch(`${EXPLORER_BASE}/addresses/${wallet}/transactions`);
+  const txRes = await blockscoutFetch(`/addresses/${wallet}/transactions`);
   const txData = txRes.ok ? await txRes.json() : { items: [] };
   const txList: any[] = txData.items || [];
 
