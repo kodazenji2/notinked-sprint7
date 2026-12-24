@@ -1,34 +1,44 @@
 
-const BASE_URL = "https://api.blockscout.com/57073/api/v2";
+const BLOCKSCOUT_BASE = "https://api.blockscout.com/57073/api/v2";
+const BLOCKSCOUT_RPC_BASE = "https://api.blockscout.com/v2/api";
 
-export async function blockscoutGet<T>(path: string): Promise<T> {
+function getHeaders(): HeadersInit {
   const apiKey = process.env.BLOCKSCOUT_API_KEY;
 
   if (!apiKey) {
     throw new Error("Missing BLOCKSCOUT_API_KEY");
   }
 
-  const response = await fetch(`${BASE_URL}${path}`, {
-    method: "GET",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      Accept: "application/json",
-    },
+  return {
+    Authorization: `Bearer ${apiKey}`,
+    Accept: "application/json",
+  };
+}
+
+export async function blockscoutFetch(
+  path: string
+): Promise<Response> {
+  return fetch(`${BLOCKSCOUT_BASE}${path}`, {
+    headers: getHeaders(),
     cache: "no-store",
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(20000),
   });
+}
 
-  const body = await response.text();
+export async function blockscoutLogsFetch(
+  params: Record<string, string>
+): Promise<Response> {
+  const url = new URL(BLOCKSCOUT_RPC_BASE);
 
-  if (!response.ok) {
-    throw new Error(
-      `Blockscout API error ${response.status}: ${body.slice(0, 300)}`
-    );
+  url.searchParams.set("chain_id", "57073");
+
+  for (const [key, value] of Object.entries(params)) {
+    url.searchParams.set(key, value);
   }
 
-  try {
-    return JSON.parse(body) as T;
-  } catch {
-    throw new Error("Blockscout returned invalid JSON");
-  }
+  return fetch(url.toString(), {
+    headers: getHeaders(),
+    cache: "no-store",
+    signal: AbortSignal.timeout(30000),
+  });
 }
