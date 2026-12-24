@@ -1,6 +1,7 @@
 import { isAddress } from "viem";
 import { INK_CLIENT } from "./inkClient";
 import { autoFlagIfRisky, isKnownRisk } from "./riskRegistry";
+import { blockscoutFetch } from "./blockscout";
 
 /**
  * Pre-ape contract checker — checks a contract BEFORE you interact with it,
@@ -18,7 +19,6 @@ import { autoFlagIfRisky, isKnownRisk } from "./riskRegistry";
  * or custom bytecode analysis. Flag this as a known gap, not a silent one.
  */
 
-const EXPLORER_BASE = "https://explorer.inkonchain.com/api/v2";
 const EIP1967_ADMIN_SLOT = "0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103" as const;
 
 const DANGEROUS_FUNCTIONS = ["mint", "blacklist", "pause", "setFee", "excludeFromFee", "setMaxTx", "blockAccount", "freeze"];
@@ -150,7 +150,7 @@ async function checkContractUncached(addressInput: string): Promise<ContractChec
   }
 
   try {
-    const res = await fetch(`${EXPLORER_BASE}/smart-contracts/${address}`);
+    const res = await blockscoutFetch(`/smart-contracts/${address}`);
     if (res.ok) {
       const data = await res.json();
       isVerified = Boolean(data.is_verified);
@@ -189,15 +189,24 @@ async function checkContractUncached(addressInput: string): Promise<ContractChec
   let deployerAddress: string | null = null;
 
   try {
-    const res = await fetch(`${EXPLORER_BASE}/addresses/${address}`);
-    if (res.ok) {
-      const data = await res.json();
-      if (!codeKnown) isContract = isContract || Boolean(data.is_contract);
-      deployerAddress = data.creator_address_hash ?? null;
+const res = await blockscoutFetch(`/addresses/${address}`);
 
+if (res.ok) {
+  const data = await res.json();
+
+  if (typeof data.is_contract === "boolean") {
+    isContract = data.is_contract;
+  }
+
+  if (typeof data.is_verified === "boolean") {
+    isVerified = data.is_verified;
+  }
+
+  deployerAddress = data.creator_address_hash ?? null;
+  
       const creationTransactionHash = data.creation_transaction_hash ?? data.creation_tx_hash;
       if (creationTransactionHash) {
-        const txRes = await fetch(`${EXPLORER_BASE}/transactions/${creationTransactionHash}`);
+        const txRes = await blockscoutFetch(`/transactions/${creationTransactionHash}`);
         if (txRes.ok) {
           const txData = await txRes.json();
           if (txData.timestamp) {
@@ -396,12 +405,12 @@ async function checkContractUncached(addressInput: string): Promise<ContractChec
 
   let topHolderPercent: number | null = null;
   try {
-    const tokenRes = await fetch(`${EXPLORER_BASE}/tokens/${address}`);
+    const tokenRes = await blockscoutFetch(`/tokens/${address}`);
     if (tokenRes.ok) {
       const tokenData = await tokenRes.json();
       contractSymbol = contractSymbol ?? tokenData.symbol ?? null;
       const totalSupply = Number(tokenData.total_supply);
-      const holdersRes = await fetch(`${EXPLORER_BASE}/tokens/${address}/holders?items_count=1`);
+      const holdersRes = await blockscoutFetch(`/tokens/${address}/holders?items_count=1`);
       if (holdersRes.ok && Number.isFinite(totalSupply) && totalSupply > 0) {
         const holdersData = await holdersRes.json();
         const topValue = Number(holdersData.items?.[0]?.value);
