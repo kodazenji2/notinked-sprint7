@@ -1,6 +1,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "crypto";
+import { isAddress } from "viem";
 import { scanWalletApprovals } from "@/lib/scanWallet";
 import { withCache } from "@/lib/cache";
 import {
@@ -18,9 +19,9 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
 
-    if (!body.wallet || typeof body.wallet !== "string") {
+    if (typeof body.wallet !== "string" || !isAddress(body.wallet)) {
       return NextResponse.json(
-        { error: "Missing wallet address" },
+        { error: "Enter a valid wallet address" },
         { status: 400 }
       );
     }
@@ -45,7 +46,7 @@ export async function POST(req: NextRequest) {
     }
 
     const result = await withCache(
-      `scan:${wallet}`,
+      `scan:v2:${wallet}`,
       60,
       () => scanWalletApprovals(wallet)
     );
