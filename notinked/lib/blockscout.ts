@@ -101,7 +101,7 @@ async function acquireGlobalRequestSlot(): Promise<void> {
   while (true) {
     const now = Date.now();
 
-    const result = await redis.eval<number[]>(
+    const result = await redis.eval<string[], number[]>(
       RATE_LIMIT_SCRIPT,
       [GLOBAL_LIMIT_KEY],
       [
@@ -160,7 +160,8 @@ function getRetryDelay(
 
 async function blockscoutRequest(
   url: string,
-  timeoutMs: number
+  timeoutMs: number,
+  retryTimeouts = true
 ): Promise<Response> {
   for (
     let attempt = 0;
@@ -179,7 +180,12 @@ async function blockscoutRequest(
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
-      if (attempt === MAX_RETRIES) {
+      // A log search that timed out is retried by the caller with a
+      // smaller block range, not by repeating the same heavy query.
+      const timedOut =
+        error instanceof Error && error.name === "TimeoutError";
+
+      if (attempt === MAX_RETRIES || (timedOut && !retryTimeouts)) {
         throw error;
       }
 
@@ -191,6 +197,11 @@ async function blockscoutRequest(
       );
 
       continue;
+    }
+
+    // A gateway timeout on a log search also means: use a smaller range.
+    if (!retryTimeouts && response.status === 504) {
+      return response;
     }
 
     // Successful responses and ordinary client errors
@@ -238,6 +249,7 @@ export async function blockscoutLogsFetch(
 
   return blockscoutRequest(
     url.toString(),
-    30_000
+    30_000,
+    false
   );
 }
