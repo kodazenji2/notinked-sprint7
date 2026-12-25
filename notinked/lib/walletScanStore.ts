@@ -43,7 +43,7 @@ export async function acquireWalletScanLock(
   const result = await redis.set(
     `${walletScanKey(wallet)}:lock`,
     lockId,
-    { nx: true, ex: 180 }
+    { nx: true, ex: 310 }
   );
 
   return result === "OK";
