@@ -4,6 +4,11 @@ import { INK_CLIENT as client } from "./inkClient";
 import { isKnownRisk } from "./riskRegistry";
 import { checkContract } from "./checkContract";
 import { blockscoutLogsFetch } from "./blockscout";
+import {
+  getWalletScan,
+  saveWalletScan,
+  type WalletScanRecord,
+} from "./walletScanStore";
 
 const APPROVAL_TOPIC0 =
   "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925";
@@ -19,6 +24,7 @@ const UNLIMITED_THRESHOLD = MAX_UINT256 / 2n;
 
 const BLOCKSCOUT_LOG_LIMIT = 1000;
 const INITIAL_BLOCK_RANGE = 100_000n;
+const REORG_OVERLAP_BLOCKS = 10n;
 
 const ERC20_ALLOWANCE_ABI = [
   {
@@ -120,7 +126,8 @@ interface BlockscoutLog {
   data: string;
   blockNumber: string;
   transactionHash: string;
-  logIndex?: string;
+  logIndex?: string | number;
+  index?: string | number;
 }
 
 interface DiscoveredLog {
@@ -161,11 +168,18 @@ function parseBlockNumber(value: string): number {
   return Number(BigInt(value));
 }
 
-function parseLogIndex(log: BlockscoutLog, fallback: number): number {
-  if (!log.logIndex) return fallback;
+function parseLogIndex(
+  log: BlockscoutLog,
+  fallback: number
+): number {
+  const value = log.logIndex ?? log.index;
+
+  if (value === undefined || value === null) {
+    return fallback;
+  }
 
   try {
-    return Number(BigInt(log.logIndex));
+    return Number(BigInt(value));
   } catch {
     return fallback;
   }
@@ -192,7 +206,9 @@ function getScanStartBlock(): bigint {
     const value = BigInt(configured);
 
     if (value < 0n) {
-      throw new Error("INK_APPROVAL_SCAN_START_BLOCK cannot be negative.");
+      throw new Error(
+        "INK_APPROVAL_SCAN_START_BLOCK cannot be negative."
+      );
     }
 
     return value;
@@ -202,6 +218,7 @@ function getScanStartBlock(): bigint {
     );
   }
 }
+
 function isNoLogsResponse(data: {
   status?: string;
   message?: string;
@@ -210,26 +227,25 @@ function isNoLogsResponse(data: {
   const result = String(data.result ?? "").toLowerCase();
   const message = String(data.message ?? "").toLowerCase();
 
-  const noLogsPatterns = [
+  const patterns = [
     "no logs found",
     "no records found",
     "no transactions found",
     "no records",
   ];
 
-  return noLogsPatterns.some(
+  return patterns.some(
     (pattern) =>
       result.includes(pattern) || message.includes(pattern)
   );
 }
 
 /**
- * Fetch one Blockscout logs range.
+ * Fetches a Blockscout logs range.
  *
- * Blockscout's logs endpoint has a 1,000-log response limit.
- * A full response is split into smaller block ranges.
- * If one individual block still reaches the limit, scanning fails
- * instead of silently returning incomplete history.
+ * Ranges returning 1,000 or more logs are split recursively.
+ * A single block returning 1,000 or more logs is treated as
+ * incomplete and causes the scan to fail.
  */
 async function fetchLogsRange(
   wallet: Address,
@@ -265,7 +281,7 @@ async function fetchLogsRange(
     if (isNoLogsResponse(data)) return [];
 
     throw new Error(
-      `Unexpected Blockscout logs response for blocks ${fromBlock}-${toBlock}: ${JSON.stringify(data).slice(0, 500)}`
+      `Unexpected Blockscout response for blocks ${fromBlock}-${toBlock}: ${JSON.stringify(data).slice(0, 500)}`
     );
   }
 
@@ -285,7 +301,7 @@ async function fetchLogsRange(
 
   if (fromBlock === toBlock) {
     throw new Error(
-      `Blockscout returned ${BLOCKSCOUT_LOG_LIMIT} or more logs for block ${fromBlock}. Results may be truncated; approval discovery cannot be marked complete.`
+      `Blockscout returned ${BLOCKSCOUT_LOG_LIMIT} or more logs for block ${fromBlock}. Results may be truncated.`
     );
   }
 
@@ -309,21 +325,116 @@ async function fetchLogsRange(
 }
 
 /**
- * Scan historical logs in block ranges.
- * Ranges are processed sequentially to avoid unnecessary API bursts.
+ * Converts previously stored Redis log data into valid Blockscout logs.
  */
-async function discoverHistoricalLogs(
+function getStoredLogs(value: unknown[]): BlockscoutLog[] {
+  return value.filter((item): item is BlockscoutLog => {
+    if (typeof item !== "object" || item === null) {
+      return false;
+    }
+
+    const log = item as Record<string, unknown>;
+
+    return (
+      typeof log.address === "string" &&
+      Array.isArray(log.topics) &&
+      typeof log.blockNumber === "string" &&
+      typeof log.transactionHash === "string" &&
+      typeof log.data === "string"
+    );
+  });
+}
+
+/**
+ * Creates a stable identity for an individual event.
+ */
+function getStoredLogKey(log: BlockscoutLog): string {
+  const index = log.logIndex ?? log.index ?? "";
+
+  return [
+    log.transactionHash.toLowerCase(),
+    String(index).toLowerCase(),
+    log.address.toLowerCase(),
+    log.topics.join(":").toLowerCase(),
+  ].join(":");
+}
+
+/**
+ * Merges newly discovered logs with the existing Redis history.
+ */
+function mergeStoredLogs(
+  existing: unknown[],
+  incoming: BlockscoutLog[]
+): BlockscoutLog[] {
+  const merged = new Map<string, BlockscoutLog>();
+
+  for (const log of getStoredLogs(existing)) {
+    merged.set(getStoredLogKey(log), log);
+  }
+
+  for (const log of incoming) {
+    merged.set(getStoredLogKey(log), log);
+  }
+
+  return [...merged.values()].sort((a, b) => {
+    const blockDifference =
+      Number(BigInt(a.blockNumber)) -
+      Number(BigInt(b.blockNumber));
+
+    if (blockDifference !== 0) {
+      return blockDifference;
+    }
+
+    return (
+      parseLogIndex(a, 0) -
+      parseLogIndex(b, 0)
+    );
+  });
+}
+
+/**
+ * Incremental historical scanner.
+ *
+ * Each successful range is saved together with its cursor.
+ * If a later range fails, completed ranges remain saved.
+ */
+async function discoverIncrementalLogs(
   wallet: Address,
   topic0: string,
-  latestBlock: bigint
+  latestBlock: bigint,
+  record: WalletScanRecord,
+  kind: "approval" | "operator"
 ): Promise<BlockscoutLog[]> {
-  const startBlock = getScanStartBlock();
+  const startBlock = BigInt(record.startBlock);
 
-  if (startBlock > latestBlock) return [];
+  const savedCursor = BigInt(
+    kind === "approval"
+      ? record.approvalCursor
+      : record.operatorCursor
+  );
 
-  const allLogs: BlockscoutLog[] = [];
+  const cursor =
+    savedCursor > latestBlock + 1n
+      ? latestBlock + 1n
+      : savedCursor;
 
-  let fromBlock = startBlock;
+  const overlapStart =
+    cursor > startBlock + REORG_OVERLAP_BLOCKS
+      ? cursor - REORG_OVERLAP_BLOCKS
+      : startBlock;
+
+  if (overlapStart > latestBlock) {
+    const saved =
+      kind === "approval"
+        ? record.approvalLogs
+        : record.operatorLogs;
+
+    return getStoredLogs(saved).filter(
+      (log) => BigInt(log.blockNumber) <= latestBlock
+    );
+  }
+
+  let fromBlock = overlapStart;
 
   while (fromBlock <= latestBlock) {
     const toBlock =
@@ -331,6 +442,7 @@ async function discoverHistoricalLogs(
         ? latestBlock
         : fromBlock + INITIAL_BLOCK_RANGE - 1n;
 
+    // Do not advance the cursor if this request fails.
     const rangeLogs = await fetchLogsRange(
       wallet,
       topic0,
@@ -338,14 +450,50 @@ async function discoverHistoricalLogs(
       toBlock
     );
 
-    allLogs.push(...rangeLogs);
+    // Read the latest saved array on every iteration.
+    const savedLogs =
+      kind === "approval"
+        ? record.approvalLogs
+        : record.operatorLogs;
+
+    const merged = mergeStoredLogs(
+      savedLogs,
+      rangeLogs
+    );
+
+    if (kind === "approval") {
+      record.approvalLogs = merged;
+      record.approvalCursor = Number(toBlock + 1n);
+    } else {
+      record.operatorLogs = merged;
+      record.operatorCursor = Number(toBlock + 1n);
+    }
+
+    record.latestBlock = Number(
+      latestBlock > BigInt(record.latestBlock)
+        ? latestBlock
+        : BigInt(record.latestBlock)
+    );
+
+    // One Redis SET saves the logs and their matching cursor together.
+    await saveWalletScan(record);
 
     fromBlock = toBlock + 1n;
   }
 
-  return allLogs;
+  const saved =
+    kind === "approval"
+      ? record.approvalLogs
+      : record.operatorLogs;
+
+  return getStoredLogs(saved).filter(
+    (log) => BigInt(log.blockNumber) <= latestBlock
+  );
 }
 
+/**
+ * Parses ERC20 Approval and ERC721 individual Approval events.
+ */
 function parseApprovalLogs(
   logs: BlockscoutLog[]
 ): {
@@ -356,31 +504,29 @@ function parseApprovalLogs(
   const nftTokens: DiscoveredNftTokenLog[] = [];
 
   logs.forEach((log, index) => {
-    if (!log.address || !log.topics || log.topics.length < 3) {
+    if (
+      !log.address ||
+      !log.topics ||
+      log.topics.length < 3 ||
+      !isAddress(log.address)
+    ) {
       return;
     }
 
-    if (!isAddress(log.address)) return;
-
-    const collectionOrToken = log.address as Address;
+    const address = log.address as Address;
     const blockNumber = parseBlockNumber(log.blockNumber);
     const logIndex = parseLogIndex(log, index);
     const transactionHash = log.transactionHash;
 
     // ERC20 Approval:
-    // topic0 = event signature
     // topic1 = owner
     // topic2 = spender
-    // data = allowance value
+    // data = allowance
     if (log.topics.length === 3) {
       const spender = addressFromTopic(log.topics[2]);
 
-      if (spender.toLowerCase() === ZERO_ADDRESS.toLowerCase()) {
-        return;
-      }
-
       erc20.push({
-        address: collectionOrToken,
+        address,
         spender,
         blockNumber,
         transactionHash,
@@ -391,10 +537,9 @@ function parseApprovalLogs(
     }
 
     // ERC721 Approval:
-    // topic0 = event signature
     // topic1 = owner
     // topic2 = approved address
-    // topic3 = tokenId
+    // topic3 = token ID
     if (log.topics.length === 4) {
       const approved = addressFromTopic(log.topics[2]);
 
@@ -407,7 +552,7 @@ function parseApprovalLogs(
       }
 
       nftTokens.push({
-        address: collectionOrToken,
+        address,
         approved,
         tokenId,
         blockNumber,
@@ -423,6 +568,9 @@ function parseApprovalLogs(
   };
 }
 
+/**
+ * Parses ERC721 ApprovalForAll events.
+ */
 function parseApprovalForAllLogs(
   logs: BlockscoutLog[]
 ): DiscoveredNftOperatorLog[] {
@@ -438,14 +586,18 @@ function parseApprovalForAllLogs(
       return;
     }
 
-    const approvedValue = log.data.toLowerCase();
+    let approved: boolean;
+
+    try {
+      approved = BigInt(log.data) !== 0n;
+    } catch {
+      return;
+    }
 
     parsed.push({
       address: log.address as Address,
       operator: addressFromTopic(log.topics[2]),
-      approved:
-        approvedValue === "0x1" ||
-        approvedValue === `0x${"0".repeat(63)}1`,
+      approved,
       blockNumber: parseBlockNumber(log.blockNumber),
       transactionHash: log.transactionHash,
       logIndex: parseLogIndex(log, index),
@@ -455,7 +607,9 @@ function parseApprovalForAllLogs(
   return sortByEventOrder(parsed);
 }
 
-function latestErc20Pairs(logs: DiscoveredLog[]): DiscoveredLog[] {
+function latestErc20Pairs(
+  logs: DiscoveredLog[]
+): DiscoveredLog[] {
   const latest = new Map<string, DiscoveredLog>();
 
   for (const log of logs) {
@@ -467,8 +621,10 @@ function latestErc20Pairs(logs: DiscoveredLog[]): DiscoveredLog[] {
     if (
       !previous ||
       log.blockNumber > previous.blockNumber ||
-      (log.blockNumber === previous.blockNumber &&
-        log.logIndex >= previous.logIndex)
+      (
+        log.blockNumber === previous.blockNumber &&
+        log.logIndex >= previous.logIndex
+      )
     ) {
       latest.set(key, log);
     }
@@ -491,8 +647,10 @@ function latestNftTokenApprovals(
     if (
       !previous ||
       log.blockNumber > previous.blockNumber ||
-      (log.blockNumber === previous.blockNumber &&
-        log.logIndex >= previous.logIndex)
+      (
+        log.blockNumber === previous.blockNumber &&
+        log.logIndex >= previous.logIndex
+      )
     ) {
       latest.set(key, log);
     }
@@ -515,8 +673,10 @@ function latestNftOperators(
     if (
       !previous ||
       log.blockNumber > previous.blockNumber ||
-      (log.blockNumber === previous.blockNumber &&
-        log.logIndex >= previous.logIndex)
+      (
+        log.blockNumber === previous.blockNumber &&
+        log.logIndex >= previous.logIndex
+      )
     ) {
       latest.set(key, log);
     }
@@ -555,7 +715,9 @@ function getRiskDetails(
     return {
       isKnownRisk: true,
       risk: "red",
-      reason: resultReason || "This address is listed as a known risk.",
+      reason:
+        resultReason ||
+        "This address is listed as a known risk.",
     };
   }
 
@@ -563,7 +725,9 @@ function getRiskDetails(
     return {
       isKnownRisk: false,
       risk: "red",
-      reason: resultReason || "Contract risk check returned a red verdict.",
+      reason:
+        resultReason ||
+        "Contract risk check returned a red verdict.",
     };
   }
 
@@ -579,14 +743,18 @@ function getRiskDetails(
     return {
       isKnownRisk: false,
       risk: "yellow",
-      reason: resultReason || "Contract risk check returned a warning.",
+      reason:
+        resultReason ||
+        "Contract risk check returned a warning.",
     };
   }
 
   return {
     isKnownRisk: false,
     risk: "green",
-    reason: resultReason || "No known risk was identified.",
+    reason:
+      resultReason ||
+      "No known risk was identified.",
   };
 }
 
@@ -626,11 +794,15 @@ async function discoverAndVerifyErc20(
   for (let i = 0; i < pairs.length; i++) {
     const result = allowanceResults[i];
 
-    if (result.status !== "success") continue;
+    if (result.status !== "success") {
+      continue;
+    }
 
     const allowance = result.result as bigint;
 
-    if (allowance === 0n) continue;
+    if (allowance === 0n) {
+      continue;
+    }
 
     active.push({
       pair: pairs[i],
@@ -641,18 +813,25 @@ async function discoverAndVerifyErc20(
   const spenderChecks = new Map<string, unknown>();
 
   await Promise.all(
-    [...new Set(active.map((item) => item.pair.spender.toLowerCase()))]
-      .map(async (spender) => {
-        const address = spender as Address;
-        spenderChecks.set(
-          spender,
-          await safelyCheckContract(address)
-        );
-      })
+    [
+      ...new Set(
+        active.map((item) =>
+          item.pair.spender.toLowerCase()
+        )
+      ),
+    ].map(async (spender) => {
+      const address = spender as Address;
+
+      spenderChecks.set(
+        spender,
+        await safelyCheckContract(address)
+      );
+    })
   );
 
   return active.map(({ pair, allowance }) => {
-    const unlimited = allowance >= UNLIMITED_THRESHOLD;
+    const unlimited =
+      allowance >= UNLIMITED_THRESHOLD;
 
     const riskDetails = getRiskDetails(
       pair.spender,
@@ -682,11 +861,11 @@ async function discoverAndVerifyNftOperators(
 
   if (latest.length === 0) return [];
 
-  const verified: NftApprovalResult[] = [];
-
   const checks = await Promise.all(
     latest.map(async (item) => {
-      if (!item.approved) return null;
+      if (!item.approved) {
+        return null;
+      }
 
       try {
         const approved = await client.readContract({
@@ -696,7 +875,9 @@ async function discoverAndVerifyNftOperators(
           args: [wallet, item.operator],
         });
 
-        if (!approved) return null;
+        if (!approved) {
+          return null;
+        }
 
         return item;
       } catch {
@@ -706,30 +887,36 @@ async function discoverAndVerifyNftOperators(
   );
 
   const active = checks.filter(
-    (item): item is DiscoveredNftOperatorLog => item !== null
+    (item): item is DiscoveredNftOperatorLog =>
+      item !== null
   );
 
   const operatorChecks = new Map<string, unknown>();
 
   await Promise.all(
-    [...new Set(active.map((item) => item.operator.toLowerCase()))]
-      .map(async (operator) => {
-        const address = operator as Address;
+    [
+      ...new Set(
+        active.map((item) =>
+          item.operator.toLowerCase()
+        )
+      ),
+    ].map(async (operator) => {
+      const address = operator as Address;
 
-        operatorChecks.set(
-          operator,
-          await safelyCheckContract(address)
-        );
-      })
+      operatorChecks.set(
+        operator,
+        await safelyCheckContract(address)
+      );
+    })
   );
 
-  for (const item of active) {
+  return active.map((item) => {
     const riskDetails = getRiskDetails(
       item.operator,
       operatorChecks.get(item.operator.toLowerCase())
     );
 
-    verified.push({
+    return {
       operator: item.operator,
       collectionAddress: item.address,
       approved: true,
@@ -738,10 +925,8 @@ async function discoverAndVerifyNftOperators(
       reason: riskDetails.reason,
       lastApprovalTxHash: item.transactionHash,
       lastApprovalBlock: item.blockNumber,
-    });
-  }
-
-  return verified;
+    };
+  });
 }
 
 async function discoverAndVerifyNftTokenApprovals(
@@ -754,7 +939,10 @@ async function discoverAndVerifyNftTokenApprovals(
 
   const verified = await Promise.all(
     latest.map(async (item) => {
-      if (item.approved.toLowerCase() === ZERO_ADDRESS.toLowerCase()) {
+      if (
+        item.approved.toLowerCase() ===
+        ZERO_ADDRESS.toLowerCase()
+      ) {
         return null;
       }
 
@@ -774,11 +962,16 @@ async function discoverAndVerifyNftTokenApprovals(
           }),
         ]);
 
-        if (owner.toLowerCase() !== wallet.toLowerCase()) {
+        if (
+          owner.toLowerCase() !== wallet.toLowerCase()
+        ) {
           return null;
         }
 
-        if (approved.toLowerCase() === ZERO_ADDRESS.toLowerCase()) {
+        if (
+          approved.toLowerCase() ===
+          ZERO_ADDRESS.toLowerCase()
+        ) {
           return null;
         }
 
@@ -804,15 +997,20 @@ async function discoverAndVerifyNftTokenApprovals(
   const approvedChecks = new Map<string, unknown>();
 
   await Promise.all(
-    [...new Set(active.map((item) => item.approved.toLowerCase()))]
-      .map(async (approved) => {
-        const address = approved as Address;
+    [
+      ...new Set(
+        active.map((item) =>
+          item.approved.toLowerCase()
+        )
+      ),
+    ].map(async (approved) => {
+      const address = approved as Address;
 
-        approvedChecks.set(
-          approved,
-          await safelyCheckContract(address)
-        );
-      })
+      approvedChecks.set(
+        approved,
+        await safelyCheckContract(address)
+      );
+    })
   );
 
   return active.map(({ item, approved }) => {
@@ -842,12 +1040,10 @@ export async function scanWalletApprovals(
   }
 
   const wallet = walletInput as Address;
-
   const latestBlock = await client.getBlockNumber();
+  const configuredStartBlock = getScanStartBlock();
 
-  const startBlock = getScanStartBlock();
-
-  if (startBlock > latestBlock) {
+  if (configuredStartBlock > latestBlock) {
     return {
       wallet,
       approvals: [],
@@ -860,45 +1056,101 @@ export async function scanWalletApprovals(
     };
   }
 
-  // ERC20 Approval and individual ERC721 Approval share the same event topic.
-  // The number of indexed topics distinguishes the two event types.
-  const approvalLogs = await discoverHistoricalLogs(
+  let record = await getWalletScan(wallet);
+
+  if (
+    !record ||
+    record.chainId !== 57073 ||
+    record.wallet.toLowerCase() !== wallet.toLowerCase()
+  ) {
+    record = {
+      wallet: wallet.toLowerCase(),
+      chainId: 57073,
+      startBlock: Number(configuredStartBlock),
+      approvalCursor: Number(configuredStartBlock),
+      operatorCursor: Number(configuredStartBlock),
+      latestBlock: 0,
+      approvalLogs: [],
+      operatorLogs: [],
+      updatedAt: Date.now(),
+    };
+  }
+
+  // Validate the existing Redis checkpoint before using it.
+  if (
+    !Number.isSafeInteger(record.startBlock) ||
+    !Number.isSafeInteger(record.approvalCursor) ||
+    !Number.isSafeInteger(record.operatorCursor) ||
+    !Number.isSafeInteger(record.latestBlock) ||
+    record.startBlock < 0 ||
+    record.approvalCursor < 0 ||
+    record.operatorCursor < 0 ||
+    record.latestBlock < 0 ||
+    !Array.isArray(record.approvalLogs) ||
+    !Array.isArray(record.operatorLogs)
+  ) {
+    throw new Error(
+      "Saved wallet scan data is invalid. Historical scanning stopped to protect checkpoint integrity."
+    );
+  }
+
+  // First: ERC20 Approval and ERC721 individual Approval.
+  const approvalLogs = await discoverIncrementalLogs(
     wallet,
     APPROVAL_TOPIC0,
-    latestBlock
+    latestBlock,
+    record,
+    "approval"
   );
 
-  const parsedApprovals = parseApprovalLogs(approvalLogs);
+  const parsedApprovals =
+    parseApprovalLogs(approvalLogs);
 
-  // ERC721 ApprovalForAll is a separate event.
-  const nftOperatorLogs = await discoverHistoricalLogs(
-    wallet,
-    APPROVAL_FOR_ALL_TOPIC0,
-    latestBlock
-  );
+  // Second: ERC721 ApprovalForAll.
+  const nftOperatorLogs =
+    await discoverIncrementalLogs(
+      wallet,
+      APPROVAL_FOR_ALL_TOPIC0,
+      latestBlock,
+      record,
+      "operator"
+    );
 
   const parsedNftOperators =
     parseApprovalForAllLogs(nftOperatorLogs);
 
-  const [approvals, nftApprovals, nftTokenApprovals] =
-    await Promise.all([
-      discoverAndVerifyErc20(wallet, parsedApprovals.erc20),
-      discoverAndVerifyNftOperators(wallet, parsedNftOperators),
-      discoverAndVerifyNftTokenApprovals(
-        wallet,
-        parsedApprovals.nftTokens
-      ),
-    ]);
+  // Finally: verify current on-chain approval state.
+  const [
+    approvals,
+    nftApprovals,
+    nftTokenApprovals,
+  ] = await Promise.all([
+    discoverAndVerifyErc20(
+      wallet,
+      parsedApprovals.erc20
+    ),
+    discoverAndVerifyNftOperators(
+      wallet,
+      parsedNftOperators
+    ),
+    discoverAndVerifyNftTokenApprovals(
+      wallet,
+      parsedApprovals.nftTokens
+    ),
+  ]);
 
   return {
     wallet,
     approvals,
     nftApprovals,
     nftTokenApprovals,
-    historicalApprovalCount: parsedApprovals.erc20.length,
-    historicalNftApprovalCount: parsedNftOperators.length,
+    historicalApprovalCount:
+      parsedApprovals.erc20.length,
+    historicalNftApprovalCount:
+      parsedNftOperators.length,
     historicalNftTokenApprovalCount:
       parsedApprovals.nftTokens.length,
-    discoveryMethod: "Blockscout historical logs + live Ink RPC verification",
+    discoveryMethod:
+      "Redis incremental Blockscout history + live Ink RPC verification",
   };
 }
