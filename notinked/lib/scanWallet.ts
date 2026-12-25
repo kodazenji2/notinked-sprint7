@@ -202,7 +202,6 @@ function getScanStartBlock(): bigint {
     );
   }
 }
-
 function isNoLogsResponse(data: {
   status?: string;
   message?: string;
@@ -211,11 +210,16 @@ function isNoLogsResponse(data: {
   const result = String(data.result ?? "").toLowerCase();
   const message = String(data.message ?? "").toLowerCase();
 
-  return (
-    result.includes("no records found") ||
-    result.includes("no transactions found") ||
-    message.includes("no records found") ||
-    message.includes("no transactions found")
+  const noLogsPatterns = [
+    "no logs found",
+    "no records found",
+    "no transactions found",
+    "no records",
+  ];
+
+  return noLogsPatterns.some(
+    (pattern) =>
+      result.includes(pattern) || message.includes(pattern)
   );
 }
 
