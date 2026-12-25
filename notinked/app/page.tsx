@@ -244,7 +244,10 @@ function WalletScanner() {
         body: JSON.stringify({ wallet }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Scan failed");
+      // 202 means another request is still scanning this wallet.
+      if (!res.ok || res.status === 202) {
+        throw new Error(data.error || "Scan failed");
+      }
       setResult(data);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Something went wrong");
@@ -291,11 +294,24 @@ function WalletScanner() {
 
           <div className="text-xs text-muted mb-4">{result.discoveryMethod}</div>
 
+          {result.unverified.length > 0 && (
+            <div className="bg-warn/10 border border-warn/40 text-warn text-sm rounded-lg px-4 py-3 mb-4">
+              {result.unverified.length} approval{result.unverified.length === 1 ? "" : "s"} could not be checked.
+              Do not treat {result.unverified.length === 1 ? "it" : "them"} as revoked. Scan again shortly.
+              {result.unverified.map((u, i) => (
+                <div key={i} className="text-xs font-mono break-all mt-2">
+                  contract: {u.contractAddress}<br />spender: {u.spender}
+                  {u.tokenId !== undefined && <><br />token ID: {u.tokenId}</>}
+                </div>
+              ))}
+            </div>
+          )}
+
           {result.approvals.length === 0 && (
             <div className="text-sm text-muted text-center py-10">
               {result.historicalApprovalCount > 0
-                ? `No currently active approvals found. ${result.historicalApprovalCount} historical approval event${result.historicalApprovalCount === 1 ? " was" : "s were"} discovered, but each allowance was revoked, spent, or could not be verified.`
-                : "No approval history found for this wallet."}
+                ? `No active token allowances confirmed. ${result.historicalApprovalCount} historical approval event${result.historicalApprovalCount === 1 ? " was" : "s were"} checked.`
+                : "No token approval history found for this wallet."}
             </div>
           )}
 
@@ -325,6 +341,31 @@ function WalletScanner() {
               );
             })}
           </div>
+
+          {result.nftTokenApprovals.length > 0 && (
+            <div className="mt-6">
+              <div className="text-xs text-muted font-mono mb-4">
+                {result.nftTokenApprovals.length} active single-NFT approval{result.nftTokenApprovals.length === 1 ? "" : "s"}
+              </div>
+              <div className="flex flex-col gap-3">
+                {result.nftTokenApprovals.map((approval, i) => {
+                  const s = RISK_STYLES[approval.risk];
+                  return (
+                    <div key={i} className={`rounded-lg border ${s.bg} ${s.border} px-4 py-3`}>
+                      <div className="flex items-center gap-2 mb-1.5">
+                        <span className={`w-2 h-2 rounded-full ${s.dot}`} />
+                        <span className={`text-xs font-semibold uppercase ${s.text}`}>{approval.risk}</span>
+                      </div>
+                      <div className="text-sm mb-1">{approval.reason}</div>
+                      <div className="text-xs text-muted font-mono break-all">approved: {approval.approved}</div>
+                      <div className="text-xs text-muted font-mono break-all">collection: {approval.collectionAddress}</div>
+                      <div className="text-xs text-muted font-mono break-all">token ID: {approval.tokenId}</div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {result.nftApprovals.length > 0 && (
             <div className="mt-6">
