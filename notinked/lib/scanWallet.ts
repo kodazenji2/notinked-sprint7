@@ -1,5 +1,10 @@
 
-import { isAddress, type Address } from "viem";
+import {
+  BaseError,
+  ContractFunctionRevertedError,
+  isAddress,
+  type Address,
+} from "viem";
 import { INK_CLIENT as client } from "./inkClient";
 import { isKnownRisk } from "./riskRegistry";
 import { checkContract } from "./checkContract";
@@ -23,7 +28,11 @@ const MAX_UINT256 = (1n << 256n) - 1n;
 const UNLIMITED_THRESHOLD = MAX_UINT256 / 2n;
 
 const BLOCKSCOUT_LOG_LIMIT = 1000;
-const INITIAL_BLOCK_RANGE = 100_000n;
+// Below this span a timeout is treated as a real failure.
+const MIN_SPLIT_SPAN = 10_000n;
+// Stop early enough to answer before the route's 300s limit.
+const SCAN_TIME_BUDGET_MS = 230_000;
+const VERIFY_CONCURRENCY = 8;
 const REORG_OVERLAP_BLOCKS = 10n;
 
 const ERC20_ALLOWANCE_ABI = [
@@ -108,6 +117,15 @@ export interface NftTokenApprovalResult {
   lastApprovalBlock: number;
 }
 
+export interface UnverifiedApproval {
+  kind: "erc20" | "nft-operator" | "nft-token";
+  contractAddress: Address;
+  spender: Address;
+  tokenId?: string;
+  lastApprovalTxHash: string;
+  lastApprovalBlock: number;
+}
+
 export interface ScanResult {
   wallet: Address;
   approvals: ApprovalResult[];
@@ -116,6 +134,7 @@ export interface ScanResult {
   historicalApprovalCount: number;
   historicalNftApprovalCount: number;
   historicalNftTokenApprovalCount: number;
+  unverified: UnverifiedApproval[];
   discoveryMethod: string;
   error?: string;
 }
@@ -240,35 +259,44 @@ function isNoLogsResponse(data: {
   );
 }
 
+class RangeTooHeavyError extends Error {}
+
 /**
- * Fetches a Blockscout logs range.
- *
- * Ranges returning 1,000 or more logs are split recursively.
- * A single block returning 1,000 or more logs is treated as
- * incomplete and causes the scan to fail.
+ * Makes one Blockscout logs request.
  */
-async function fetchLogsRange(
+async function requestLogs(
   wallet: Address,
   topic0: string,
   fromBlock: bigint,
   toBlock: bigint
 ): Promise<BlockscoutLog[]> {
-  const params: Record<string, string> = {
-    module: "logs",
-    action: "getLogs",
-    fromBlock: fromBlock.toString(),
-    toBlock: toBlock.toString(),
-    topic0,
-    topic1: addressTopic(wallet),
-    topic0_1_opr: "and",
-  };
+  const range = `blocks ${fromBlock}-${toBlock}`;
+  let response: Response;
 
-  const response = await blockscoutLogsFetch(params);
+  try {
+    response = await blockscoutLogsFetch({
+      module: "logs",
+      action: "getLogs",
+      fromBlock: fromBlock.toString(),
+      toBlock: toBlock.toString(),
+      topic0,
+      topic1: addressTopic(wallet),
+      topic0_1_opr: "and",
+    });
+  } catch (error) {
+    if (error instanceof Error && error.name === "TimeoutError") {
+      throw new RangeTooHeavyError(`Blockscout timed out for ${range}.`);
+    }
+    throw error;
+  }
 
   if (!response.ok) {
-    throw new Error(
-      `Blockscout logs request failed (${response.status}) for blocks ${fromBlock}-${toBlock}.`
-    );
+    const message = `Blockscout logs request failed (${response.status}) for ${range}.`;
+
+    if ([408, 413, 500, 502, 504].includes(response.status)) {
+      throw new RangeTooHeavyError(message);
+    }
+    throw new Error(message);
   }
 
   const data = (await response.json()) as {
@@ -277,51 +305,29 @@ async function fetchLogsRange(
     result?: unknown;
   };
 
-  if (!Array.isArray(data.result)) {
-    if (isNoLogsResponse(data)) return [];
+  if (isNoLogsResponse(data)) return [];
 
-    throw new Error(
-      `Unexpected Blockscout response for blocks ${fromBlock}-${toBlock}: ${JSON.stringify(data).slice(0, 500)}`
-    );
+  if (
+    !Array.isArray(data.result) ||
+    (data.status === "0" && data.result.length === 0)
+  ) {
+    const detail = JSON.stringify(data).slice(0, 300);
+    const message = `Unexpected Blockscout response for ${range}: ${detail}`;
+
+    if (/time(d)? ?out|range/i.test(detail)) {
+      throw new RangeTooHeavyError(message);
+    }
+    throw new Error(message);
   }
 
-  const logs = data.result as BlockscoutLog[];
+  return data.result as BlockscoutLog[];
+}
 
-  if (data.status === "0" && logs.length === 0) {
-    if (isNoLogsResponse(data)) return [];
-
-    throw new Error(
-      `Blockscout returned status 0: ${String(data.message ?? data.result)}`
-    );
-  }
-
-  if (logs.length < BLOCKSCOUT_LOG_LIMIT) {
-    return logs;
-  }
-
-  if (fromBlock === toBlock) {
-    throw new Error(
-      `Blockscout returned ${BLOCKSCOUT_LOG_LIMIT} or more logs for block ${fromBlock}. Results may be truncated.`
-    );
-  }
-
-  const midpoint = (fromBlock + toBlock) / 2n;
-
-  const firstHalf = await fetchLogsRange(
-    wallet,
-    topic0,
-    fromBlock,
-    midpoint
+function isAscending(logs: BlockscoutLog[]): boolean {
+  return logs.every(
+    (log, i) =>
+      i === 0 || BigInt(logs[i - 1].blockNumber) <= BigInt(log.blockNumber)
   );
-
-  const secondHalf = await fetchLogsRange(
-    wallet,
-    topic0,
-    midpoint + 1n,
-    toBlock
-  );
-
-  return [...firstHalf, ...secondHalf];
 }
 
 /**
@@ -403,7 +409,8 @@ async function discoverIncrementalLogs(
   topic0: string,
   latestBlock: bigint,
   record: WalletScanRecord,
-  kind: "approval" | "operator"
+  kind: "approval" | "operator",
+  deadline: number
 ): Promise<BlockscoutLog[]> {
   const startBlock = BigInt(record.startBlock);
 
@@ -434,51 +441,91 @@ async function discoverIncrementalLogs(
     );
   }
 
+  // Ask for everything at once. Narrow the range only if Blockscout
+  // cannot answer it, and continue from the last block if it is full.
   let fromBlock = overlapStart;
+  let span = latestBlock - overlapStart + 1n;
+  // Lowered after a timeout, so the same oversized query is not repeated.
+  let maxSpan = span;
 
   while (fromBlock <= latestBlock) {
+    if (Date.now() > deadline) {
+      throw new Error(
+        "The scan is not finished yet. Progress is saved; press Scan again to continue."
+      );
+    }
+
     const toBlock =
-      fromBlock + INITIAL_BLOCK_RANGE - 1n > latestBlock
+      fromBlock + span - 1n > latestBlock
         ? latestBlock
-        : fromBlock + INITIAL_BLOCK_RANGE - 1n;
+        : fromBlock + span - 1n;
 
-    // Do not advance the cursor if this request fails.
-    const rangeLogs = await fetchLogsRange(
-      wallet,
-      topic0,
-      fromBlock,
-      toBlock
-    );
+    let logs: BlockscoutLog[];
 
-    // Read the latest saved array on every iteration.
-    const savedLogs =
-      kind === "approval"
-        ? record.approvalLogs
-        : record.operatorLogs;
+    try {
+      logs = await requestLogs(wallet, topic0, fromBlock, toBlock);
+    } catch (error) {
+      const size = toBlock - fromBlock + 1n;
+
+      if (error instanceof RangeTooHeavyError && size > MIN_SPLIT_SPAN) {
+        maxSpan = size / 2n;
+        span = maxSpan;
+        continue;
+      }
+      throw error;
+    }
+
+    let complete = logs;
+    let next = toBlock + 1n;
+
+    if (logs.length >= BLOCKSCOUT_LOG_LIMIT) {
+      if (fromBlock === toBlock) {
+        throw new Error(
+          `Block ${fromBlock} has ${BLOCKSCOUT_LOG_LIMIT} or more matching logs. Results may be truncated.`
+        );
+      }
+
+      const last = BigInt(logs[logs.length - 1].blockNumber);
+
+      if (!isAscending(logs) || last < fromBlock) {
+        // Order cannot be trusted, so halve the range instead.
+        span = (toBlock - fromBlock + 1n) / 2n;
+        continue;
+      }
+
+      if (last === fromBlock) {
+        // One block fills the page. Query it alone to report it.
+        span = 1n;
+        continue;
+      }
+
+      // The last block may be cut off, so fetch it again.
+      complete = logs.filter((log) => BigInt(log.blockNumber) < last);
+      next = last;
+    }
 
     const merged = mergeStoredLogs(
-      savedLogs,
-      rangeLogs
+      kind === "approval" ? record.approvalLogs : record.operatorLogs,
+      complete
     );
 
     if (kind === "approval") {
       record.approvalLogs = merged;
-      record.approvalCursor = Number(toBlock + 1n);
+      record.approvalCursor = Number(next);
     } else {
       record.operatorLogs = merged;
-      record.operatorCursor = Number(toBlock + 1n);
+      record.operatorCursor = Number(next);
     }
 
-    record.latestBlock = Number(
-      latestBlock > BigInt(record.latestBlock)
-        ? latestBlock
-        : BigInt(record.latestBlock)
-    );
+    record.latestBlock = Math.max(record.latestBlock, Number(latestBlock));
+    record.updatedAt = Date.now();
 
     // One Redis SET saves the logs and their matching cursor together.
     await saveWalletScan(record);
 
-    fromBlock = toBlock + 1n;
+    fromBlock = next;
+    const rest = latestBlock - next + 1n;
+    span = rest < maxSpan ? rest : maxSpan;
   }
 
   const saved =
@@ -488,6 +535,15 @@ async function discoverIncrementalLogs(
 
   return getStoredLogs(saved).filter(
     (log) => BigInt(log.blockNumber) <= latestBlock
+  );
+}
+
+/**
+ * Blockscout always returns four topics, padding unused ones with null.
+ */
+function realTopics(log: BlockscoutLog): string[] {
+  return (log.topics ?? []).filter(
+    (topic): topic is string => typeof topic === "string" && topic !== ""
   );
 }
 
@@ -504,10 +560,11 @@ function parseApprovalLogs(
   const nftTokens: DiscoveredNftTokenLog[] = [];
 
   logs.forEach((log, index) => {
+    const topics = realTopics(log);
+
     if (
       !log.address ||
-      !log.topics ||
-      log.topics.length < 3 ||
+      topics.length < 3 ||
       !isAddress(log.address)
     ) {
       return;
@@ -522,8 +579,8 @@ function parseApprovalLogs(
     // topic1 = owner
     // topic2 = spender
     // data = allowance
-    if (log.topics.length === 3) {
-      const spender = addressFromTopic(log.topics[2]);
+    if (topics.length === 3) {
+      const spender = addressFromTopic(topics[2]);
 
       erc20.push({
         address,
@@ -540,13 +597,13 @@ function parseApprovalLogs(
     // topic1 = owner
     // topic2 = approved address
     // topic3 = token ID
-    if (log.topics.length === 4) {
-      const approved = addressFromTopic(log.topics[2]);
+    if (topics.length === 4) {
+      const approved = addressFromTopic(topics[2]);
 
       let tokenId: bigint;
 
       try {
-        tokenId = BigInt(log.topics[3]);
+        tokenId = BigInt(topics[3]);
       } catch {
         return;
       }
@@ -580,8 +637,7 @@ function parseApprovalForAllLogs(
     if (
       !log.address ||
       !isAddress(log.address) ||
-      !log.topics ||
-      log.topics.length !== 3
+      realTopics(log).length !== 3
     ) {
       return;
     }
@@ -596,7 +652,7 @@ function parseApprovalForAllLogs(
 
     parsed.push({
       address: log.address as Address,
-      operator: addressFromTopic(log.topics[2]),
+      operator: addressFromTopic(realTopics(log)[2]),
       approved,
       blockNumber: parseBlockNumber(log.blockNumber),
       transactionHash: log.transactionHash,
@@ -685,168 +741,168 @@ function latestNftOperators(
   return [...latest.values()];
 }
 
-function getRiskDetails(
-  address: Address,
-  contractResult?: unknown,
-  unlimited = false
-): {
+async function mapLimited<T, R>(
+  items: T[],
+  worker: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = [];
+
+  for (let i = 0; i < items.length; i += VERIFY_CONCURRENCY) {
+    results.push(
+      ...(await Promise.all(
+        items.slice(i, i + VERIFY_CONCURRENCY).map(worker)
+      ))
+    );
+  }
+
+  return results;
+}
+
+type RiskDetails = {
   isKnownRisk: boolean;
   risk: ApprovalRisk;
   reason: string;
-} {
-  const known = Boolean(isKnownRisk(address));
+};
 
-  const result =
-    contractResult && typeof contractResult === "object"
-      ? (contractResult as Record<string, unknown>)
-      : {};
+async function getRiskDetails(
+  address: Address,
+  unlimited = false
+): Promise<RiskDetails> {
+  let entry: Awaited<ReturnType<typeof isKnownRisk>>;
+  let check: Awaited<ReturnType<typeof checkContract>> | undefined;
+  let failed = false;
 
-  const resultRisk =
-    typeof result.risk === "string"
-      ? result.risk.toLowerCase()
-      : "";
-
-  const resultReason =
-    typeof result.reason === "string"
-      ? result.reason
-      : "";
-
-  if (known) {
-    return {
-      isKnownRisk: true,
-      risk: "red",
-      reason:
-        resultReason ||
-        "This address is listed as a known risk.",
-    };
+  try {
+    entry = await isKnownRisk(address);
+  } catch {
+    failed = true;
   }
 
-  if (resultRisk === "red") {
-    return {
-      isKnownRisk: false,
-      risk: "red",
-      reason:
-        resultReason ||
-        "Contract risk check returned a red verdict.",
-    };
+  if (entry) {
+    return { isKnownRisk: true, risk: "red", reason: entry.reason };
+  }
+
+  try {
+    check = await checkContract(address);
+  } catch {
+    failed = true;
+  }
+
+  const reasons = check?.reasons?.join(" ") ?? "";
+
+  if (check?.risk === "red") {
+    return { isKnownRisk: false, risk: "red", reason: reasons };
   }
 
   if (unlimited) {
     return {
       isKnownRisk: false,
       risk: "yellow",
-      reason: "Unlimited token allowance is active.",
+      reason: `Unlimited token allowance is active. ${reasons}`.trim(),
     };
   }
 
-  if (resultRisk === "yellow") {
+  if (failed || !check || check.incomplete) {
     return {
       isKnownRisk: false,
       risk: "yellow",
-      reason:
-        resultReason ||
-        "Contract risk check returned a warning.",
+      reason: `The risk check could not be completed. ${reasons}`.trim(),
     };
   }
 
   return {
     isKnownRisk: false,
-    risk: "green",
-    reason:
-      resultReason ||
-      "No known risk was identified.",
+    risk: check.risk,
+    reason: reasons || "No known risk was identified.",
   };
 }
 
-async function safelyCheckContract(
-  address: Address
-): Promise<unknown> {
-  try {
-    return await checkContract(address);
-  } catch {
-    return undefined;
-  }
+/** Looks up each distinct address once. */
+function riskLookup() {
+  const cache = new Map<string, Promise<RiskDetails>>();
+
+  return (address: Address, unlimited = false) => {
+    const key = `${address.toLowerCase()}:${unlimited}`;
+    let found = cache.get(key);
+
+    if (!found) {
+      found = getRiskDetails(address, unlimited);
+      cache.set(key, found);
+    }
+
+    return found;
+  };
+}
+
+/** True only when the contract itself rejected the call. */
+function isRevert(error: unknown): boolean {
+  return (
+    error instanceof BaseError &&
+    error.walk((e) => e instanceof ContractFunctionRevertedError) !== null
+  );
 }
 
 async function discoverAndVerifyErc20(
   wallet: Address,
-  logs: DiscoveredLog[]
+  logs: DiscoveredLog[],
+  unverified: UnverifiedApproval[]
 ): Promise<ApprovalResult[]> {
   const pairs = latestErc20Pairs(logs);
 
   if (pairs.length === 0) return [];
 
-  const allowanceResults = await client.multicall({
-    contracts: pairs.map((pair) => ({
-      address: pair.address,
-      abi: ERC20_ALLOWANCE_ABI,
-      functionName: "allowance" as const,
-      args: [wallet, pair.spender] as const,
-    })),
-    allowFailure: true,
-  });
+  const markUnverified = (pair: DiscoveredLog) =>
+    unverified.push({
+      kind: "erc20",
+      contractAddress: pair.address,
+      spender: pair.spender,
+      lastApprovalTxHash: pair.transactionHash,
+      lastApprovalBlock: pair.blockNumber,
+    });
 
-  const active: Array<{
-    pair: DiscoveredLog;
-    allowance: bigint;
-  }> = [];
+  let allowanceResults: Array<{ status: string; result?: unknown }>;
 
-  for (let i = 0; i < pairs.length; i++) {
+  try {
+    allowanceResults = await client.multicall({
+      contracts: pairs.map((pair) => ({
+        address: pair.address,
+        abi: ERC20_ALLOWANCE_ABI,
+        functionName: "allowance" as const,
+        args: [wallet, pair.spender] as const,
+      })),
+      allowFailure: true,
+    });
+  } catch {
+    pairs.forEach(markUnverified);
+    return [];
+  }
+
+  const active: Array<{ pair: DiscoveredLog; allowance: bigint }> = [];
+
+  pairs.forEach((pair, i) => {
     const result = allowanceResults[i];
 
     if (result.status !== "success") {
-      continue;
+      markUnverified(pair);
+      return;
     }
 
     const allowance = result.result as bigint;
 
-    if (allowance === 0n) {
-      continue;
-    }
+    if (allowance !== 0n) active.push({ pair, allowance });
+  });
 
-    active.push({
-      pair: pairs[i],
-      allowance,
-    });
-  }
+  const risk = riskLookup();
 
-  const spenderChecks = new Map<string, unknown>();
-
-  await Promise.all(
-    [
-      ...new Set(
-        active.map((item) =>
-          item.pair.spender.toLowerCase()
-        )
-      ),
-    ].map(async (spender) => {
-      const address = spender as Address;
-
-      spenderChecks.set(
-        spender,
-        await safelyCheckContract(address)
-      );
-    })
-  );
-
-  return active.map(({ pair, allowance }) => {
-    const unlimited =
-      allowance >= UNLIMITED_THRESHOLD;
-
-    const riskDetails = getRiskDetails(
-      pair.spender,
-      spenderChecks.get(pair.spender.toLowerCase()),
-      unlimited
-    );
+  return mapLimited(active, async ({ pair, allowance }) => {
+    const unlimited = allowance >= UNLIMITED_THRESHOLD;
 
     return {
       spender: pair.spender,
       tokenAddress: pair.address,
       currentAllowance: allowance.toString(),
       isUnlimited: unlimited,
-      isKnownRisk: riskDetails.isKnownRisk,
-      risk: riskDetails.risk,
-      reason: riskDetails.reason,
+      ...(await risk(pair.spender, unlimited)),
       lastApprovalTxHash: pair.transactionHash,
       lastApprovalBlock: pair.blockNumber,
     };
@@ -855,181 +911,112 @@ async function discoverAndVerifyErc20(
 
 async function discoverAndVerifyNftOperators(
   wallet: Address,
-  logs: DiscoveredNftOperatorLog[]
+  logs: DiscoveredNftOperatorLog[],
+  unverified: UnverifiedApproval[]
 ): Promise<NftApprovalResult[]> {
-  const latest = latestNftOperators(logs);
+  const latest = latestNftOperators(logs).filter((item) => item.approved);
 
-  if (latest.length === 0) return [];
+  const checks = await mapLimited(latest, async (item) => {
+    try {
+      const approved = await client.readContract({
+        address: item.address,
+        abi: ERC721_IS_APPROVED_FOR_ALL_ABI,
+        functionName: "isApprovedForAll",
+        args: [wallet, item.operator],
+      });
 
-  const checks = await Promise.all(
-    latest.map(async (item) => {
-      if (!item.approved) {
-        return null;
-      }
-
-      try {
-        const approved = await client.readContract({
-          address: item.address,
-          abi: ERC721_IS_APPROVED_FOR_ALL_ABI,
-          functionName: "isApprovedForAll",
-          args: [wallet, item.operator],
-        });
-
-        if (!approved) {
-          return null;
-        }
-
-        return item;
-      } catch {
-        return null;
-      }
-    })
-  );
+      return approved ? item : null;
+    } catch {
+      unverified.push({
+        kind: "nft-operator",
+        contractAddress: item.address,
+        spender: item.operator,
+        lastApprovalTxHash: item.transactionHash,
+        lastApprovalBlock: item.blockNumber,
+      });
+      return null;
+    }
+  });
 
   const active = checks.filter(
-    (item): item is DiscoveredNftOperatorLog =>
-      item !== null
+    (item): item is DiscoveredNftOperatorLog => item !== null
   );
+  const risk = riskLookup();
 
-  const operatorChecks = new Map<string, unknown>();
-
-  await Promise.all(
-    [
-      ...new Set(
-        active.map((item) =>
-          item.operator.toLowerCase()
-        )
-      ),
-    ].map(async (operator) => {
-      const address = operator as Address;
-
-      operatorChecks.set(
-        operator,
-        await safelyCheckContract(address)
-      );
-    })
-  );
-
-  return active.map((item) => {
-    const riskDetails = getRiskDetails(
-      item.operator,
-      operatorChecks.get(item.operator.toLowerCase())
-    );
-
-    return {
-      operator: item.operator,
-      collectionAddress: item.address,
-      approved: true,
-      isKnownRisk: riskDetails.isKnownRisk,
-      risk: riskDetails.risk,
-      reason: riskDetails.reason,
-      lastApprovalTxHash: item.transactionHash,
-      lastApprovalBlock: item.blockNumber,
-    };
-  });
+  return mapLimited(active, async (item) => ({
+    operator: item.operator,
+    collectionAddress: item.address,
+    approved: true,
+    ...(await risk(item.operator)),
+    lastApprovalTxHash: item.transactionHash,
+    lastApprovalBlock: item.blockNumber,
+  }));
 }
 
 async function discoverAndVerifyNftTokenApprovals(
   wallet: Address,
-  logs: DiscoveredNftTokenLog[]
+  logs: DiscoveredNftTokenLog[],
+  unverified: UnverifiedApproval[]
 ): Promise<NftTokenApprovalResult[]> {
-  const latest = latestNftTokenApprovals(logs);
+  const latest = latestNftTokenApprovals(logs).filter(
+    (item) => item.approved.toLowerCase() !== ZERO_ADDRESS
+  );
 
-  if (latest.length === 0) return [];
+  const verified = await mapLimited(latest, async (item) => {
+    try {
+      const [owner, approved] = await Promise.all([
+        client.readContract({
+          address: item.address,
+          abi: ERC721_OWNER_OF_ABI,
+          functionName: "ownerOf",
+          args: [item.tokenId],
+        }),
+        client.readContract({
+          address: item.address,
+          abi: ERC721_GET_APPROVED_ABI,
+          functionName: "getApproved",
+          args: [item.tokenId],
+        }),
+      ]);
 
-  const verified = await Promise.all(
-    latest.map(async (item) => {
       if (
-        item.approved.toLowerCase() ===
-        ZERO_ADDRESS.toLowerCase()
+        owner.toLowerCase() !== wallet.toLowerCase() ||
+        approved.toLowerCase() === ZERO_ADDRESS
       ) {
         return null;
       }
 
-      try {
-        const [owner, approved] = await Promise.all([
-          client.readContract({
-            address: item.address,
-            abi: ERC721_OWNER_OF_ABI,
-            functionName: "ownerOf",
-            args: [item.tokenId],
-          }),
-          client.readContract({
-            address: item.address,
-            abi: ERC721_GET_APPROVED_ABI,
-            functionName: "getApproved",
-            args: [item.tokenId],
-          }),
-        ]);
-
-        if (
-          owner.toLowerCase() !== wallet.toLowerCase()
-        ) {
-          return null;
-        }
-
-        if (
-          approved.toLowerCase() ===
-          ZERO_ADDRESS.toLowerCase()
-        ) {
-          return null;
-        }
-
-        return {
-          item,
-          approved,
-        };
-      } catch {
-        return null;
+      return { item, approved };
+    } catch (error) {
+      // A revert means the token no longer exists. Anything else is unknown.
+      if (!isRevert(error)) {
+        unverified.push({
+          kind: "nft-token",
+          contractAddress: item.address,
+          spender: item.approved,
+          tokenId: item.tokenId.toString(),
+          lastApprovalTxHash: item.transactionHash,
+          lastApprovalBlock: item.blockNumber,
+        });
       }
-    })
-  );
+      return null;
+    }
+  });
 
   const active = verified.filter(
-    (
-      value
-    ): value is {
-      item: DiscoveredNftTokenLog;
-      approved: Address;
-    } => value !== null
+    (value): value is { item: DiscoveredNftTokenLog; approved: Address } =>
+      value !== null
   );
+  const risk = riskLookup();
 
-  const approvedChecks = new Map<string, unknown>();
-
-  await Promise.all(
-    [
-      ...new Set(
-        active.map((item) =>
-          item.approved.toLowerCase()
-        )
-      ),
-    ].map(async (approved) => {
-      const address = approved as Address;
-
-      approvedChecks.set(
-        approved,
-        await safelyCheckContract(address)
-      );
-    })
-  );
-
-  return active.map(({ item, approved }) => {
-    const riskDetails = getRiskDetails(
-      approved,
-      approvedChecks.get(approved.toLowerCase())
-    );
-
-    return {
-      approved,
-      collectionAddress: item.address,
-      tokenId: item.tokenId.toString(),
-      isKnownRisk: riskDetails.isKnownRisk,
-      risk: riskDetails.risk,
-      reason: riskDetails.reason,
-      lastApprovalTxHash: item.transactionHash,
-      lastApprovalBlock: item.blockNumber,
-    };
-  });
+  return mapLimited(active, async ({ item, approved }) => ({
+    approved,
+    collectionAddress: item.address,
+    tokenId: item.tokenId.toString(),
+    ...(await risk(approved)),
+    lastApprovalTxHash: item.transactionHash,
+    lastApprovalBlock: item.blockNumber,
+  }));
 }
 
 export async function scanWalletApprovals(
@@ -1040,6 +1027,7 @@ export async function scanWalletApprovals(
   }
 
   const wallet = walletInput as Address;
+  const deadline = Date.now() + SCAN_TIME_BUDGET_MS;
   const latestBlock = await client.getBlockNumber();
   const configuredStartBlock = getScanStartBlock();
 
@@ -1052,6 +1040,7 @@ export async function scanWalletApprovals(
       historicalApprovalCount: 0,
       historicalNftApprovalCount: 0,
       historicalNftTokenApprovalCount: 0,
+      unverified: [],
       discoveryMethod: "Blockscout",
     };
   }
@@ -1100,7 +1089,8 @@ export async function scanWalletApprovals(
     APPROVAL_TOPIC0,
     latestBlock,
     record,
-    "approval"
+    "approval",
+    deadline
   );
 
   const parsedApprovals =
@@ -1113,13 +1103,16 @@ export async function scanWalletApprovals(
       APPROVAL_FOR_ALL_TOPIC0,
       latestBlock,
       record,
-      "operator"
+      "operator",
+      deadline
     );
 
   const parsedNftOperators =
     parseApprovalForAllLogs(nftOperatorLogs);
 
   // Finally: verify current on-chain approval state.
+  const unverified: UnverifiedApproval[] = [];
+
   const [
     approvals,
     nftApprovals,
@@ -1127,15 +1120,18 @@ export async function scanWalletApprovals(
   ] = await Promise.all([
     discoverAndVerifyErc20(
       wallet,
-      parsedApprovals.erc20
+      parsedApprovals.erc20,
+      unverified
     ),
     discoverAndVerifyNftOperators(
       wallet,
-      parsedNftOperators
+      parsedNftOperators,
+      unverified
     ),
     discoverAndVerifyNftTokenApprovals(
       wallet,
-      parsedApprovals.nftTokens
+      parsedApprovals.nftTokens,
+      unverified
     ),
   ]);
 
@@ -1150,6 +1146,7 @@ export async function scanWalletApprovals(
       parsedNftOperators.length,
     historicalNftTokenApprovalCount:
       parsedApprovals.nftTokens.length,
+    unverified,
     discoveryMethod:
       "Redis incremental Blockscout history + live Ink RPC verification",
   };
